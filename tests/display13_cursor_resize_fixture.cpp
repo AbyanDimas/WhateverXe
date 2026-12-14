@@ -39,7 +39,7 @@ static unsigned selectedPipe;
 namespace TGLFBBinding {
  enum class Status {Unavailable,Complete};
  struct Object {void *p;unsigned size;};
- struct Objects {Object controller,fb,path,plane,port;unsigned owner;bool logical;};
+ struct Objects {Object controller,fb,path,plane,port;uintptr_t owner,logical;};
  struct Result {Status status;unsigned framebuffer,pipe,ddi,plane;};
  Result inspect(const Objects&,void*,unsigned){return {Status::Complete,selectedPipe,selectedPipe,selectedPipe,0};}
 }

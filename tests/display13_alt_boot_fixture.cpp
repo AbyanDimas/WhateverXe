@@ -113,6 +113,7 @@ struct {IOService *controller;IOSimpleLock *lock;uintptr_t base;unsigned admitte
 bool adlnIRQOwner(IOService *ctl){return display13FBIRQ.controller==ctl;}
 bool adlnWriterMappingBound(){return true;}
 uintptr_t display13FBExpectedOwner(void*){return 0;}
+uintptr_t dsiLogicalSurface(const void *){return 0;}
 alignas(8) uint8_t gpuBytes[0x1500]{};
 bool adlnSharedBinding(void *ctl,void *gpu){return ctl==irq.provider && gpu==gpuBytes;}
 void adlnFault(bool &f,unsigned){f=true;}

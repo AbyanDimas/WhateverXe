@@ -142,13 +142,19 @@ int main() {
     stopped.r[0x70008]=Request;assert(singlePipeLayout(stopped,st).status==Status::Conflict && !stopped.writes);
     assert(tracker(io,s)==Status::Complete);
     for(auto reg:regs)assert((io.r[reg]&MinTracker)==0x10000 && (io.r[reg]&0xF80000)==0x400000);
-    assert(power(io,s,7,3)==Status::Complete && s.owned==4);
+    // Display13 MBUS_HASHING_MODE_2x2 (bit 30 == 0) stripes MBUS0 across S0/S1
+    // and MBUS1 across S2/S3; requesting S2 powers the full S2/S3 pair, and
+    // releasing MBUS1 powers both off with full 10us settling per slice.
+    assert(requiredSlices(s,0)==0 && requiredSlices(s,1)==3 && requiredSlices(s,2)==3 &&
+        requiredSlices(s,4)==12 && requiredSlices(s,8)==12 && requiredSlices(s,7)==15);
+    assert(power(io,s,7,3)==Status::Complete && s.owned==12 && s.requested==15);
     assert(power(io,s,3,3)==Status::Complete && !s.owned && s.requested==3);
-    assert(io.delays==20); // Full 10us settling for acquisition and release.
+    assert(io.delays==40); // Full 10us settling for acquiring and releasing both S2 and S3.
     assert(power(io,s,0,0)==Status::Conflict && s.requested==3); // Cannot underreport a tracked active consumer.
     IO joined;joined.r[0x4438C]=0xC0000700;joined.r[0x7027C]=0x0FFF0000;
     for(auto reg:regs)joined.r[reg]|=Request|On;
     State j;assert(begin(joined,j)==Status::Complete && j.consumers==15);
+    assert(requiredSlices(j,1)==15 && requiredSlices(j,0)==0);
     assert(singlePipeLayout(joined,j).status==Status::Topology && !joined.writes);
     assert(tracker(joined,j)==Status::Complete && (joined.r[regs[0]]&MinTracker)==0x30000);
     IO wrong;wrong.r[0x7027C]=0x0FFF0000;State w;assert(begin(wrong,w)==Status::Topology && !wrong.writes);
@@ -194,8 +200,9 @@ int main() {
     assert(preparePrimary(reentrant,re,50,2047)==Status::Conflict && !reentrant.writes);
     IO disabled;State dis;assert(begin(disabled,dis)==Status::Complete);
     assert(preparePrimary(disabled,dis,0,0)==Status::Range && !disabled.writes);
-    // A borrowed S0 remains; an S1 acquired for a previous allocation is
-    // releasable only after a qualified forward-frame latch of the new range.
+    // A borrowed S0 remains; shrinking back to S0 still needs a qualified
+    // forward-frame latch to retire S1 from consumers/unretired, while 2x2
+    // MBUS0 keeps S1 powered until pipe A stops.
     IO retirement;retirement.r[0x7027C]=0x03FF0000;retirement.r[regs[1]]&=~(Request|On);
     State rt;assert(begin(retirement,rt)==Status::Complete && rt.initialRequests==1);
     assert(preparePrimary(retirement,rt,0,2047)==Status::Complete && rt.owned==2);
@@ -206,7 +213,7 @@ int main() {
     assert(retire(retirement,noProgress,0x03FF0000,0,10,10)==Status::Conflict && noProgress.unretired==3 && rt.owned==2);
     auto wrongRange=rt;
     assert(retire(retirement,wrongRange,0x07FF0000,0,10,11)==Status::Conflict && wrongRange.unretired==3);
-    assert(retire(retirement,rt,0x03FF0000,0,0xFFFFFFFE,0)==Status::Complete && !rt.unretired && !rt.owned && rt.requested==1);
+    assert(retire(retirement,rt,0x03FF0000,0,0xFFFFFFFE,0)==Status::Complete && !rt.unretired && rt.consumers==1 && rt.owned==2 && rt.requested==3);
     IO cursor;State cs;assert(begin(cursor,cs)==Status::Complete);
     assert(prepareCursor(cursor,cs)==Status::Range && !cursor.writes); // GOP primary overlaps native cursor reservation.
     IO cursorReady;cursorReady.r[0x7027C]=0x07FF0028;State cr;
@@ -378,14 +385,15 @@ int main() {
      assert(pipeLayout(hardware,third,2).status==Status::Range); // B's existing full S2/3 cannot be stolen for C.
      assert(singlePipeLayout(io,s).status==Status::Topology);}
     // Two owners can use different byte ranges of the same physical slice.
-    // Stopping C cannot clear B's S2 request, even though the masks are equal.
+    // Under 2x2 MBUS1 both S2 and S3 stay powered while either owner is active;
+    // stopping C cannot clear B's MBUS1 pair, and stopping B releases both.
     {IO io;State s;assert(begin(io,s)==Status::Complete && bindOffPipe(io,s,1)==Status::Complete && bindOffPipe(io,s,2)==Status::Complete);
      assert(preparePrimary(io,s,2088,2499,1)==Status::Complete);io.r[0x7127C]=0x01C30028U;
      assert(finishPrimary(io,s,1)==Status::Complete && retire(io,s,io.r[0x7127C],0,10,11,1)==Status::Complete);
      assert(preparePrimary(io,s,2600,2899,2)==Status::Complete);io.r[0x7227C]=0x03530228U;
      assert(finishPrimary(io,s,2)==Status::Complete && retire(io,s,io.r[0x7227C],0,20,21,2)==Status::Complete);
-     assert(s.owned==4 && s.pipe[1].consumers==4 && s.pipe[2].consumers==4);
-     assert(stopPipe(io,s,2)==Status::Complete && s.owned==4 && s.requested==7 && s.pipe[1].consumers==4);
+     assert(s.owned==12 && s.requested==15 && s.pipe[1].consumers==4 && s.pipe[2].consumers==4);
+     assert(stopPipe(io,s,2)==Status::Complete && s.owned==12 && s.requested==15 && s.pipe[1].consumers==4);
      assert(stopPipe(io,s,1)==Status::Complete && !s.owned && s.requested==3 && s.consumers==3);
      assert(detach(io,s,2)==Status::Complete && s.selected==3 && !s.pipe[2].primary.end);}
     // Three-connector board capacity reserves B/C before their arrival.
@@ -440,8 +448,10 @@ int main() {
      {auto other=s;auto hw=io;assert(preparePrimary(hw,other,2600,2899,2)==Status::Range && hw.writes==io.writes);}
      assert(retire(io,s,io.r[0x7127C],0,10,11,1)==Status::Complete && !s.pipe[1].heldPrimary.end);
      assert(preparePrimary(io,s,2600,2899,2)==Status::Complete);}
-    // A's ACK while B has old S3 consumers does not release S3. Only B's
-    // own qualified ACK can do that, and a failed release restores its hold.
+    // A's ACK while B has old S3 consumers does not clear B's hold. Under 2x2
+    // MBUS1, B's own ACK retires S3 from unretired/heldPrimary while keeping
+    // the S2/S3 pair powered; stopping B releases MBUS1 and a failed S3
+    // readback faults without losing A's consumers.
     {IO io;State s;assert(begin(io,s)==Status::Complete && bindOffPipe(io,s,1)==Status::Complete);
      assert(preparePrimary(io,s,2088,4095,1)==Status::Complete);io.r[0x7127C]=0x07FF0028U;
      assert(finishPrimary(io,s,1)==Status::Complete && retire(io,s,io.r[0x7127C],0,10,11,1)==Status::Complete);
@@ -449,6 +459,18 @@ int main() {
      assert(finishPrimary(io,s,1)==Status::Complete && s.pipe[1].unretired==12);
      assert(preparePrimary(io,s,40,2047)==Status::Complete);io.r[0x7027C]=0x07FF0028;assert(finishPrimary(io,s)==Status::Complete);
      assert(retire(io,s,0x07FF0028,0,20,21)==Status::Complete && s.pipe[1].unretired==12 && s.owned==12);
+     assert(retire(io,s,io.r[0x7127C],0,30,31,1)==Status::Complete && !s.pipe[1].unretired && !s.pipe[1].heldPrimary.end && s.owned==12 && s.requested==15);
+     io.reject=regs[3];
+     assert(stopPipe(io,s,1)==Status::Readback && s.faulted && s.pipe[0].consumers==3);}
+    // Failed slice-release rollback on retire() when releasing a full MBUS bank
+    // (or non-2x2 synthetic MBUS) restores unretired and heldPrimary.
+    {IO io;State s;assert(begin(io,s)==Status::Complete && bindOffPipe(io,s,1)==Status::Complete);
+     s.mbus=0; // Non-2x2 synthetic state to exercise per-slice release rollback inside retire().
+     io.r[0x4438C]=0;
+     assert(preparePrimary(io,s,2088,4095,1)==Status::Complete);io.r[0x7127C]=0x07FF0028U;
+     assert(finishPrimary(io,s,1)==Status::Complete && retire(io,s,io.r[0x7127C],0,10,11,1)==Status::Complete);
+     assert(preparePrimary(io,s,2088,2999,1)==Status::Complete);io.r[0x7127C]=0x03B70028U;
+     assert(finishPrimary(io,s,1)==Status::Complete && s.pipe[1].unretired==12);
      io.reject=regs[3];const auto old=s.pipe[1];
      assert(retire(io,s,io.r[0x7127C],0,30,31,1)==Status::Readback && s.faulted && s.pipe[1].unretired==old.unretired &&
         s.pipe[1].heldPrimary.end==old.heldPrimary.end && s.pipe[0].consumers==3);}
@@ -466,5 +488,47 @@ int main() {
         for(unsigned q=p+1;q<3;++q)if(mask&(1U<<q)) {const auto b=plannedLayout(mask,q);assert(!overlap(a.primary,b.primary) && !overlap(a.primary,b.cursor) && !overlap(a.cursor,b.primary) && !overlap(a.cursor,b.cursor));}
     }
     assert(plannedLayout(0,0).status==Status::Topology && plannedLayout(8,0).status==Status::Topology && plannedLayout(1,3).status==Status::Topology);
+    // Opt-in releaseInitial clears firmware-enabled DBUF slices on stop,
+    // then resumeEngine re-enables only the slices actually used by Pipe A.
+    {IO io;for(unsigned i=0;i<4;++i)io.r[regs[i]]=Request|On|0x0040C000U;
+     State s;assert(begin(io,s)==Status::Complete && s.initialRequests==15 && !s.owned);
+     io.r[0x70008]=0;io.r[0x70180]=0;io.r[0x70080]=0;
+     assert(stop(io,s,true)==Status::Complete && !s.initialRequests && !s.requested && !s.powered && !s.owned);
+     for(unsigned i=0;i<4;++i)assert(!(io.r[regs[i]]&(Request|On)));
+     assert(resumeEngine(io,s)==Status::Complete && s.requested==3 && s.powered==3 && s.owned==3);
+     assert((io.r[regs[0]]&(Request|On))==(Request|On) && (io.r[regs[1]]&(Request|On))==(Request|On));
+     assert(!(io.r[regs[2]]&(Request|On)) && !(io.r[regs[3]]&(Request|On)));}
+    // Mid-loop readback failure during stop(releaseInitial=true) restores s.owned cleanly.
+    {IO io;for(unsigned i=0;i<4;++i)io.r[regs[i]]=Request|On|0x0040C000U;
+     State s;assert(begin(io,s)==Status::Complete && s.initialRequests==15 && !s.owned);
+     io.r[0x70008]=0;io.r[0x70180]=0;io.r[0x70080]=0;
+     io.r[regs[2]]=UINT32_MAX;
+     assert(stop(io,s,true)==Status::Readback && s.faulted && !s.owned && s.initialRequests==15);}
+    // Donor TGL setupPlanarSurfaceDBUF() single-slice writes (0x03FF0028 / 0x02A90028)
+    // upgrade to Display 13's 2-slice Pipe A allocation (0x07FF0028) for pure RGB only,
+    // keeping DBUF_CTL_S1 powered across post-DC9 wake and retire().
+    {IO io;for(unsigned i=0;i<4;++i)io.r[regs[i]]=Request|On|0x0040C000U;
+     State s;assert(begin(io,s)==Status::Complete);
+     io.r[0x70008]=0;io.r[0x70180]=0;io.r[0x70080]=0;
+     assert(stop(io,s,true)==Status::Complete && !s.initialRequests);
+     assert(resumeEngine(io,s)==Status::Complete && s.powered==3);
+     assert(upgradePlanarPrimaryRaw(s,0,0x03FF0028U,0)==0x07FF0028U);
+     assert(upgradePlanarPrimaryRaw(s,0,0x02A90028U,0)==0x07FF0028U);
+     assert(upgradePlanarPrimaryRaw(s,0,0x07FF0028U,0)==0x07FF0028U);
+     // Never alter planar YUV (plane6 != 0), joined MBUS, Pipe B/C, non-40 start, or overlapping cursor.
+     assert(upgradePlanarPrimaryRaw(s,0,0x03FF0028U,0x03FF01FFU)==0x03FF0028U);
+     assert(upgradePlanarPrimaryRaw(s,1,0x03FF0028U,0)==0x03FF0028U);
+     assert(upgradePlanarPrimaryRaw(s,0,0x03FF0000U,0)==0x03FF0000U);
+     State sj=s;sj.joined=true;assert(upgradePlanarPrimaryRaw(sj,0,0x03FF0028U,0)==0x03FF0028U);
+     State sc=s;sc.pipe[0].cursor={1024,1064};assert(upgradePlanarPrimaryRaw(sc,0,0x03FF0028U,0)==0x03FF0028U);
+     // Full wake sequence: preparePrimary(upgraded) -> finishPrimary -> retire keeps S0+S1 on.
+     const auto upgraded=upgradePlanarPrimaryRaw(s,0,0x03FF0028U,0);
+     const auto r=hardwareRange(s,0,upgraded);
+     assert(preparePrimary(io,s,r.start,r.end-1,0)==Status::Complete);
+     io.r[0x7027C]=upgraded;
+     assert(finishPrimary(io,s,0)==Status::Complete);
+     io.r[0x70180]=0x84001000U;
+     assert(retire(io,s,upgraded,0,10,11,0)==Status::Complete);
+     assert(s.powered==3 && (io.r[regs[1]]&(Request|On))==(Request|On));}
     puts("AlderLakeN DBUF fixtures passed: absolute ownership / MBUS-relative native and MMIO, independent Linux examples, A register invariance, 12-bit ranges, boot topology, tracker preservation, primary/cursor allocation, slice lifetime, native update transaction, retirement conditions, slice release and failures");
 }

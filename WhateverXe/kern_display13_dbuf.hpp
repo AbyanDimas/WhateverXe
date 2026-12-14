@@ -65,6 +65,18 @@ inline uint32_t allowed(const State &s,unsigned p) {
     if(p>=3)return 0;
     return s.joined ? (p==0 ? 15U : 0U) : p==0 ? 3U : 12U;
 }
+// Display 13 MBUS_CTL (0x4438C) hashing modes (Bspec 49255 / Linux i915
+// adlp_allowed_dbufs): in unjoined MBUS_HASHING_MODE_2x2 (bit 30 == 0), MBUS0
+// stripes across S0+S1 (0x3) and MBUS1 stripes across S2+S3 (0xC) regardless
+// of whether a pipe's DDB range fits within 1024 blocks; joined
+// MBUS_HASHING_MODE_1x4 stripes across all four slices (0xF). Powering only
+// half of an active MBUS bank corrupts scanout into 64-pixel vertical stripes.
+inline uint32_t requiredSlices(const State &s,uint32_t mask) {
+    if(!mask)return 0;
+    if(s.joined)return 15U;
+    if(s.mbus && !(s.mbus&On))return ((mask&3U)?3U:0U)|((mask&12U)?12U:0U);
+    return mask;
+}
 // State ranges and pendingRaw use absolute DBUF blocks. Plane registers and
 // the native plane ABI use MBUS-relative blocks. In unjoined ADL-P/N, B/C's
 // MBUS bank starts at S3 (2048); A and joined A start at zero.
@@ -274,7 +286,7 @@ template<class IO> Status power(IO &io,State &s,uint32_t wanted,uint32_t consume
     if(wells==UINT32_MAX || (wells&3)!=3 || io.read(0x4438C)!=s.mbus)return fail(s,Status::Power);
     // Predecessor requests are retained until explicit resource ownership
     // transfer. A power enable does not itself authorize their teardown.
-    wanted|=s.initialRequests;
+    wanted=requiredSlices(s,wanted)|s.initialRequests;
     // Preflight all requests before changing any of them. An unexpected owner
     // change in a later slice must not first power off an earlier slice.
     uint32_t before[4] {};
@@ -509,7 +521,7 @@ template<class IO> Status detach(IO &io,State &s,unsigned index) {
 }
 // Global display-engine/clock teardown still proves every powered bank is
 // stopped, including unbound/foreign consumers. No per-pipe ACK substitutes it.
-template<class IO> Status stop(IO &io,State &s) {
+template<class IO> Status stop(IO &io,State &s,bool releaseInitial=false) {
     if(s.faulted)return Status::Faulted;
     if(!s.begun)return Status::Unavailable;
     if(s.updating)return fail(s,Status::Conflict);
@@ -531,14 +543,41 @@ template<class IO> Status stop(IO &io,State &s) {
     const auto captured=captureCredits(io,s);if(captured!=Status::Complete)return captured;
     PipeAllocation old[3];
     for(unsigned p=0;p<3;++p) {old[p]=s.pipe[p];s.pipe[p].consumers=s.pipe[p].unretired=0;s.pipe[p].heldPrimary=s.pipe[p].heldCursor={};}
+    const auto oldInitial=s.initialRequests,oldOwned=s.owned;
+    if(releaseInitial && s.initialRequests) {
+        for(unsigned i=0;i<4;++i) {
+            const auto bit=1U<<i;
+            if(!(s.initialRequests&bit))continue;
+            const auto value=io.read(regs[i]);
+            if(value==UINT32_MAX) {s.owned=oldOwned;for(unsigned p=0;p<3;++p)s.pipe[p]=old[p];syncMasks(s);return fail(s,Status::Readback);}
+            if(value&Request)s.owned|=bit;
+        }
+        s.initialRequests=0;
+    }
     syncMasks(s);const auto result=power(io,s,0,0);
-    if(result!=Status::Complete) {for(unsigned p=0;p<3;++p)s.pipe[p]=old[p];syncMasks(s);}
+    if(result!=Status::Complete) {s.initialRequests=oldInitial;s.owned=oldOwned;for(unsigned p=0;p<3;++p)s.pipe[p]=old[p];syncMasks(s);}
     return result;
 }
 // Core preparePrimary accepts ABSOLUTE blocks and an inclusive end.
 // The native adapter converts its relative ABI before calling this. Reserve before the
 // native write and keep each old range until that same pipe's frame ACK.
 // Per-pipe transactions can coexist; shared power IO remains caller-serialized.
+// Donor AppleIntelPlane::setupPlanarSurfaceDBUF() hardcodes Tiger Lake's
+// 1-slice Pipe A RGB allocation (0x03FF0028 or 0x02A90028, S0 only). On
+// Display 13 (ADL-P/RPL-P), shrinking Pipe A to S0-only after DC9 sleep lets
+// retire() power off DBUF_CTL_S1 (0x44FE8), causing 64px vertical stripes on
+// high-bandwidth panels (e.g. 3200x2000@120Hz). Keep Pipe A on its planned
+// 2-slice Display 13 allocation (0x07FF0028) for pure RGB (non-planar) writes.
+inline uint32_t upgradePlanarPrimaryRaw(const State &s,unsigned pipe,uint32_t raw,uint32_t planarPlane6Raw) {
+    if(pipe!=0 || s.joined || planarPlane6Raw!=0)return raw;
+    if((raw&0xFFFU)!=40U || ((raw>>16)&0xFFFU)>=2047U)return raw;
+    const auto plan=plannedLayout(s.capacity ? s.capacity : s.selected,pipe);
+    if(plan.status!=Status::Complete || !valid(plan.primary))return raw;
+    if(overlap(plan.primary,s.pipe[pipe].cursor) || overlapsOther(s,pipe,plan.primary))return raw;
+    const auto planRaw=hardwareRaw(s,pipe,plan.primary);
+    if(planRaw==UINT32_MAX || planRaw<=raw)return raw;
+    return planRaw;
+}
 template<class IO> Status preparePrimary(IO &io,State &s,uint32_t start,uint32_t end,unsigned index=0) {
     if(s.faulted)return Status::Faulted;
     if(!s.begun || index>=3 || !(s.selected&(1U<<index)))return Status::Unavailable;

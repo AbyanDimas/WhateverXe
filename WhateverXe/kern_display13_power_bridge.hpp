@@ -83,9 +83,9 @@ struct NativeBridge {
         if(port>=7 || !auxCommands[port])return false;
         const bool ready=auxHeld(io,port);--auxCommands[port];return ready;
     }
-    template<class IO> Result suspend(IO &io) {
+    template<class IO> Result suspend(IO &io,bool releaseBorrowed=false) {
         if(auxBusy())return {};
-        auto result=Display13Power::suspend(io,state);
+        auto result=Display13Power::suspend(io,state,releaseBorrowed);
         if(result.status==Status::Complete)bootLinkRequest=bootAuxRequest=false;
         return result;
     }
