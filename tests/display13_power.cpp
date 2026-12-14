@@ -268,5 +268,26 @@ int main() {
      State s;Lease a;assert(initialize(io,s,All));auto r=acquire(io,s,a,BootHDMIA);
      assert(r.status==Status::StateTimeout && r.domain==unsigned(Domain::DDIA) && io.time==1000);
      assert(!a.owner && !r.rollbackFailed && s.faulted && io.regs[DDI]==0xc);empty(s);}
+    // Opt-in releaseBorrowed clears inherited firmware requests on system suspend,
+    // then restore() re-acquires only the active logical leases as owned.
+    {IO io;io.regs[Driver]=0xFC0F;io.regs[DDI]=0x3;io.regs[AUX]=0x3;
+     State s;Lease a;
+     assert(initialize(io,s,All) && ok(acquire(io,s,a,BootHDMIA)));
+     assert(!s.owned && s.refs[0]==1 && s.refs[2]==1 && s.refs[7]==1);
+     auto sr=suspend(io,s,true);
+     assert(ok(sr) && s.suspended && !s.owned && !s.borrowed && sr.writes==7);
+     assert(io.regs[Driver]==0 && io.regs[DDI]==0 && io.regs[AUX]==0);
+     auto rr=restore(io,s);
+     assert(ok(rr) && !s.suspended && s.owned==0x85 && !s.borrowed && rr.writes==3);
+     assert(io.regs[Driver]==0x0C03 && io.regs[DDI]==3 && io.regs[AUX]==0);
+     auto sr2=suspend(io,s,true);
+     assert(ok(sr2) && s.suspended && !s.owned && !s.borrowed && sr2.writes==3 && io.regs[Driver]==0 && io.regs[DDI]==0);
+     assert(ok(restore(io,s)) && s.owned==0x85 && ok(release(io,s,a)));empty(s);}
+    // BIOS-held wells still report forcedOn without faulting opt-in suspend.
+    {IO io;io.regs[Driver]=0xFC0F;io.regs[0x45400]=2;State s;Lease a;
+     assert(initialize(io,s,All) && ok(acquire(io,s,a,BootHDMIA)));
+     auto sr=suspend(io,s,true);
+     assert(ok(sr) && !s.faulted && s.suspended && !(io.regs[Driver]&0xAA0A) && (sr.forcedOn&1) && io.regs[0x45400]==2);
+     assert(ok(restore(io,s)) && ok(release(io,s,a)));empty(s);}
     puts("PASS Display13 power requests: leases, suspend/restore without count duplication, borrowed requests, bounded faults. Synthetic IO only.");
 }

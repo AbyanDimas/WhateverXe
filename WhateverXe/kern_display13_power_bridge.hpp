@@ -79,9 +79,9 @@ struct NativeBridge {
         if(port>=7 || !auxCommands[port])return false;
         const bool ready=auxHeld(io,port);--auxCommands[port];return ready;
     }
-    template<class IO> Result suspend(IO &io) {
+    template<class IO> Result suspend(IO &io,bool releaseBorrowed=false) {
         if(auxBusy())return {};
-        return Display13Power::suspend(io,state);
+        return Display13Power::suspend(io,state,releaseBorrowed);
     }
 
     // Require the native resource leases, not merely another consumer's

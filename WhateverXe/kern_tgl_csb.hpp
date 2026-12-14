@@ -18,6 +18,18 @@ constexpr uint32_t pointerResetWrite(uint32_t index) {
 	return 0x0F0F0000U | (index << 8) | index;
 }
 
+// Reset bits 15:12 (HWSP write pointer), bits 11:8 (read pointer), and
+// bits 3:0 (MMIO write pointer) together to `index` (11 for 12-entry CSB ->
+// 0xFF0FBB0B), leaving reserved bits 7:4 (mask bits 23:20) untouched.
+// Writing 0 to bits 15:12 (e.g. 0xFFFF0B0B) starts HWSP one slot ahead of MMIO,
+// whereas preserving bits 15:12 across S0ix wake leaves a pre-sleep HWSP pointer
+// while MMIO resets to 11. Resetting all three nibbles to ResetIndex aligns both
+// HWSP and MMIO write pointers to slot 0 on the next event.
+constexpr uint32_t pointerResetWriteAll(uint32_t index) {
+	const uint32_t v = index & 0xFU;
+	return 0xFF0F0000U | (v << 12) | (v << 8) | v;
+}
+
 // TGL format only; Xe_HP has different bit positions. A context identity has
 // both an 11-bit ID and a 6-bit submission counter. Never infer lite restore
 // from the ID alone, or from a zero low nibble in the donor's translated flags.
@@ -183,6 +195,26 @@ void initialize(State &state, IO &io) {
 	io.resetPointers(ResetIndex);
 	state.head = ResetIndex;
 	state.error = Error::None;
+}
+
+// Mirror initial streamer construction on wake: clear CPU HWSP tail/entries and
+// software/native head to ResetIndex (11) and mark hardwareReady=false WITHOUT
+// touching ForceWake or MMIO before startGraphicsEngine() programs GFX_MODE
+// bit 3 (12-entry CSB mode) and HWS_PGA.
+template<class IO>
+void prepareDeferredWake(State &state, IO &io, uint32_t &nativeHead, bool &hardwareReady) {
+	__atomic_store_n(&hardwareReady, false, __ATOMIC_RELEASE);
+	io.writeTail(ResetIndex);
+	for (uint32_t i = 0; i < Capacity; ++i)
+		io.writeEntry(i, Sentinel);
+	io.flushEntriesAndTail();
+	state.head = ResetIndex;
+	state.error = Error::None;
+	nativeHead = ResetIndex;
+}
+
+inline bool shouldProcessCSB(const bool &hardwareReady) {
+	return __atomic_load_n(&hardwareReady, __ATOMIC_ACQUIRE);
 }
 
 // IO readEntry is one aligned 64-bit HWSP load. nowNs is monotonic; delayUs(1)

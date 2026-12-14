@@ -130,17 +130,30 @@ template<class IO> Status wait(IO &io, uint32_t reg, uint32_t mask, unsigned tim
     }
 }
 
-// Clear only our request; state may remain on for a BIOS/DMC/KVMR/debug
+// Clear only our request by default; state may remain on for a BIOS/DMC/KVMR/debug
 // requester. A posting read proves request release, not hardware shutdown.
-template<class IO> Status clear(IO &io, State &s, unsigned d, Result &r) {
+// Opt-in includeBorrowed (system sleep) also clears inherited driver requests and
+// polls up to 1 ms for well disable, reporting forcedOn if another requester holds it.
+template<class IO> Status clear(IO &io, State &s, unsigned d, Result &r, bool includeBorrowed = false) {
     const uint32_t mask = 1U << d, reg = control(d), req = request(d);
-    if (!(s.owned & mask)) return Status::Complete;
+    const bool owned = (s.owned & mask) != 0;
+    const bool borrowed = includeBorrowed && (s.borrowed & mask) != 0;
+    if (!owned && !borrowed) return Status::Complete;
     uint32_t value;
     if (!valid(io, reg, value)) return Status::Unavailable;
-    if (value & req) { io.write(reg, value & ~req); ++r.writes; }
+    bool cleared = false;
+    if (value & req) { io.write(reg, value & ~req); ++r.writes; cleared = true; }
     if (!valid(io, reg, value)) return Status::Unavailable;
     if (value & req) return Status::ReleaseFailed;
     s.owned &= ~mask;
+    if (borrowed) s.borrowed &= ~mask;
+    if (includeBorrowed && cleared && (value & enabled(d))) {
+        for (unsigned us = 0; us < 1000; ++us) {
+            io.delayUs(1);
+            if (!valid(io, reg, value)) return Status::Unavailable;
+            if (!(value & enabled(d))) break;
+        }
+    }
     if (value & enabled(d)) r.forcedOn |= mask;
     return Status::Complete;
 }
@@ -272,7 +285,7 @@ template<class IO> Result release(IO &io, State &s, Lease &lease) {
 // Native override(false) temporarily removes physical requests without
 // changing logical get/put counts. Caller proves all affected users and IRQs
 // quiescent. Predecessor requests remain borrowed; only our requests are cut.
-template<class IO> Result suspend(IO &io,State &s) {
+template<class IO> Result suspend(IO &io,State &s,bool releaseBorrowed=false) {
     Result r;
     if(!s.ready || s.faulted)return r;
     if(s.suspended) {r.status=Status::Complete;return r;}
@@ -288,7 +301,7 @@ template<class IO> Result suspend(IO &io,State &s) {
     }
     for(unsigned d=Count;d-- >0;) {
         r.domain=d;
-        r.status=clear(io,s,d,r);
+        r.status=clear(io,s,d,r,releaseBorrowed);
         if(r.status!=Status::Complete) {s.faulted=true;return r;}
     }
     s.suspended=true;r.status=Status::Complete;r.domain=Count;return r;

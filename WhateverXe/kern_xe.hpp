@@ -912,6 +912,9 @@ private:
 	static void wrapTGLHangRingDump(void *ring, void *registers);
 	mach_vm_address_t orgTGLRecovery {};
 	static void wrapTGLRecovery(void *channel);
+	mach_vm_address_t orgTGLContextFree {}, orgTGLTaskFree {};
+	static void wrapTGLContextFree(void *context);
+	static void wrapTGLTaskFree(void *task);
 	static void wrapTGLFastCopy(void *context, void *params, const void *rects, void *workarounds);
 	mach_vm_address_t orgTGLHostSubmit {}, orgTGLHostWait {}, orgTGLHostCSB {}, orgTGLHostCSBPanic {}, orgTGLHostCSBIDPanic {};
 	mach_vm_address_t orgTGLHostIRQEnable {}, orgTGLHostIRQClassEnable {}, orgTGLHostIRQClassDisable {};

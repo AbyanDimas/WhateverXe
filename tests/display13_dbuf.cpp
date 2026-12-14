@@ -465,5 +465,47 @@ int main() {
         for(unsigned q=p+1;q<3;++q)if(mask&(1U<<q)) {const auto b=plannedLayout(mask,q);assert(!overlap(a.primary,b.primary) && !overlap(a.primary,b.cursor) && !overlap(a.cursor,b.primary) && !overlap(a.cursor,b.cursor));}
     }
     assert(plannedLayout(0,0).status==Status::Topology && plannedLayout(8,0).status==Status::Topology && plannedLayout(1,3).status==Status::Topology);
+    // Opt-in releaseInitial clears firmware-enabled DBUF slices on stop,
+    // then resumeEngine re-enables only the slices actually used by Pipe A.
+    {IO io;for(unsigned i=0;i<4;++i)io.r[regs[i]]=Request|On|0x0040C000U;
+     State s;assert(begin(io,s)==Status::Complete && s.initialRequests==15 && !s.owned);
+     io.r[0x70008]=0;io.r[0x70180]=0;io.r[0x70080]=0;
+     assert(stop(io,s,true)==Status::Complete && !s.initialRequests && !s.requested && !s.powered && !s.owned);
+     for(unsigned i=0;i<4;++i)assert(!(io.r[regs[i]]&(Request|On)));
+     assert(resumeEngine(io,s)==Status::Complete && s.requested==3 && s.powered==3 && s.owned==3);
+     assert((io.r[regs[0]]&(Request|On))==(Request|On) && (io.r[regs[1]]&(Request|On))==(Request|On));
+     assert(!(io.r[regs[2]]&(Request|On)) && !(io.r[regs[3]]&(Request|On)));}
+    // Mid-loop readback failure during stop(releaseInitial=true) restores s.owned cleanly.
+    {IO io;for(unsigned i=0;i<4;++i)io.r[regs[i]]=Request|On|0x0040C000U;
+     State s;assert(begin(io,s)==Status::Complete && s.initialRequests==15 && !s.owned);
+     io.r[0x70008]=0;io.r[0x70180]=0;io.r[0x70080]=0;
+     io.r[regs[2]]=UINT32_MAX;
+     assert(stop(io,s,true)==Status::Readback && s.faulted && !s.owned && s.initialRequests==15);}
+    // Donor TGL setupPlanarSurfaceDBUF() single-slice writes (0x03FF0028 / 0x02A90028)
+    // upgrade to Display 13's 2-slice Pipe A allocation (0x07FF0028) for pure RGB only,
+    // keeping DBUF_CTL_S1 powered across post-DC9 wake and retire().
+    {IO io;for(unsigned i=0;i<4;++i)io.r[regs[i]]=Request|On|0x0040C000U;
+     State s;assert(begin(io,s)==Status::Complete);
+     io.r[0x70008]=0;io.r[0x70180]=0;io.r[0x70080]=0;
+     assert(stop(io,s,true)==Status::Complete && !s.initialRequests);
+     assert(resumeEngine(io,s)==Status::Complete && s.powered==3);
+     assert(upgradePlanarPrimaryRaw(s,0,0x03FF0028U,0)==0x07FF0028U);
+     assert(upgradePlanarPrimaryRaw(s,0,0x02A90028U,0)==0x07FF0028U);
+     assert(upgradePlanarPrimaryRaw(s,0,0x07FF0028U,0)==0x07FF0028U);
+     // Never alter planar YUV (plane6 != 0), joined MBUS, Pipe B/C, non-40 start, or overlapping cursor.
+     assert(upgradePlanarPrimaryRaw(s,0,0x03FF0028U,0x03FF01FFU)==0x03FF0028U);
+     assert(upgradePlanarPrimaryRaw(s,1,0x03FF0028U,0)==0x03FF0028U);
+     assert(upgradePlanarPrimaryRaw(s,0,0x03FF0000U,0)==0x03FF0000U);
+     State sj=s;sj.joined=true;assert(upgradePlanarPrimaryRaw(sj,0,0x03FF0028U,0)==0x03FF0028U);
+     State sc=s;sc.pipe[0].cursor={1024,1064};assert(upgradePlanarPrimaryRaw(sc,0,0x03FF0028U,0)==0x03FF0028U);
+     // Full wake sequence: preparePrimary(upgraded) -> finishPrimary -> retire keeps S0+S1 on.
+     const auto upgraded=upgradePlanarPrimaryRaw(s,0,0x03FF0028U,0);
+     const auto r=hardwareRange(s,0,upgraded);
+     assert(preparePrimary(io,s,r.start,r.end-1,0)==Status::Complete);
+     io.r[0x7027C]=upgraded;
+     assert(finishPrimary(io,s,0)==Status::Complete);
+     io.r[0x70180]=0x84001000U;
+     assert(retire(io,s,upgraded,0,10,11,0)==Status::Complete);
+     assert(s.powered==3 && (io.r[regs[1]]&(Request|On))==(Request|On));}
     puts("AlderLakeN DBUF fixtures passed: absolute ownership / MBUS-relative native and MMIO, independent Linux examples, A register invariance, 12-bit ranges, boot topology, tracker preservation, primary/cursor allocation, slice lifetime, native update transaction, retirement conditions, slice release and failures");
 }

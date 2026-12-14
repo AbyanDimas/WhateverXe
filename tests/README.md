@@ -442,3 +442,12 @@ boundary. The existing Display13 PWM branch also makes no AUX calls and preserve
 the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
 protect Display12 backend selection and installation dispatch; their combination
 is not a full kernel startup replay.
+
+`tgl_csb_wake` checks `TGLCSB::pointerResetWriteAll(11) == 0xFF0FBB0B`,
+`prepareDeferredWake`, and `shouldProcessCSB`: resetting bits 15:12 (HWSP write
+pointer), 11:8 (read pointer) and 3:0 (MMIO write pointer) together aligns both
+write pointers to slot 0 after S0ix wake without mutating reserved bits 7:4
+(mask bits 23:20), while `prepareDeferredWake` clears CPU HWSP storage and marks
+`hardwareReady = false` without touching ForceWake or MMIO before
+`startGraphicsEngine()` programs `GFX_MODE` bit 3 and `HWS_PGA`. Live S0ix
+sleep/wake, ForceWake ordering and GPU execution require hardware verification.
