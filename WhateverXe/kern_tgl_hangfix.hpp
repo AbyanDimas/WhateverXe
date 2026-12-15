@@ -88,7 +88,7 @@ volatile uint8_t *sBar = nullptr;
 
 inline volatile uint8_t *mapBar() {
     if (!sBar && sGpu) {
-        sBarMap = sGpu->mapDeviceMemoryWithRegister(0x10);
+        sBarMap = sGpu->mapDeviceMemoryWithRegister(0x10, kIOMapInhibitCache);
         if (sBarMap && sBarMap->getLength() >= 0x200000U) {
             sBar = reinterpret_cast<volatile uint8_t *>(sBarMap->getVirtualAddress());
         } else if (sBarMap) {
@@ -300,7 +300,7 @@ inline __attribute__((noinline)) void initWatchdogs(IOPCIDevice *gpu, bool disab
         sIecpCall = thread_call_allocate(iecpTimerCallback, nullptr);
         if (sIecpCall) {
             uint64_t dl = 0;
-            clock_interval_to_deadline(60000, 1000000, &dl);
+            clock_interval_to_deadline(3000, 1000000, &dl);
             thread_call_enter_delayed(sIecpCall, dl);
             IORegistryEntry::getRegistryRoot()->setProperty("TGLWa14011060649Ready", true);
             if (auto live = OSSerializer::forTarget(nullptr, serializeIecpLive)) {

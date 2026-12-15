@@ -13862,15 +13862,17 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
-			if (!adlnDetected && xelpSelectedGPU) {
-				const bool disableIecp = checkKernelArgument("-wex-noiecp");
-				const bool disableSemKick = checkKernelArgument("-wex-nosemkick");
-				const bool disableScanlineKick = checkKernelArgument("-wex-noscanlinekick");
+			const bool disableIecp = checkKernelArgument("-wex-noiecp");
+			const bool disableSemKick = checkKernelArgument("-wex-nosemkick");
+			const bool disableScanlineKick = checkKernelArgument("-wex-noscanlinekick");
+			const bool hangFixHostReady = recoveryRequested && recoveryOK && hostOK;
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLHangFixGate", hangFixHostReady && xelpSelectedGPU != nullptr);
+			if (hangFixHostReady && xelpSelectedGPU) {
 				TGLHangFix::initWatchdogs(xelpSelectedGPU, disableIecp, disableSemKick);
-				if (!disableScanlineKick && recoveryRequested && recoveryOK && hostOK) {
-					const bool kickReady = TGLHangFix::installScanlineKick(patcher, index, address, size);
-					IORegistryEntry::getRegistryRoot()->setProperty("WEXScanlineKickReady", kickReady);
-				}
+			}
+			if (hangFixHostReady && !disableScanlineKick) {
+				const bool kickReady = TGLHangFix::installScanlineKick(patcher, index, address, size);
+				IORegistryEntry::getRegistryRoot()->setProperty("WEXScanlineKickReady", kickReady);
 			}
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
