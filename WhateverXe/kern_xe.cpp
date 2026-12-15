@@ -51,6 +51,7 @@
 #include "kern_tgl_context_teardown.hpp"
 #include "kern_display13_sleep_wells.hpp"
 #include "kern_hdmi_edid.hpp"
+#include "kern_tgl_hangfix.hpp"
 
 namespace {
 bool display13HDMIRawEDID = false;
@@ -13861,6 +13862,16 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+			if (!adlnDetected && xelpSelectedGPU) {
+				const bool disableIecp = checkKernelArgument("-wex-noiecp");
+				const bool disableSemKick = checkKernelArgument("-wex-nosemkick");
+				const bool disableScanlineKick = checkKernelArgument("-wex-noscanlinekick");
+				TGLHangFix::initWatchdogs(xelpSelectedGPU, disableIecp, disableSemKick);
+				if (!disableScanlineKick && recoveryRequested && recoveryOK && hostOK) {
+					const bool kickReady = TGLHangFix::installScanlineKick(patcher, index, address, size);
+					IORegistryEntry::getRegistryRoot()->setProperty("WEXScanlineKickReady", kickReady);
+				}
+			}
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.

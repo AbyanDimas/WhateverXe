@@ -155,5 +155,8 @@
   "-wex-no-edp": [],
   "-wex-d13-sleep-wells": [],
   "-wex-noccs": [],
-  "-wex-vp9": []
+  "-wex-vp9": [],
+  "-wex-noiecp": [],
+  "-wex-nosemkick": [],
+  "-wex-noscanlinekick": []
 }
