@@ -591,6 +591,9 @@ private:
  static void display13PanelTiming(void *controller,bool apply);
  static bool display13PanelAUX(void *controller,uint32_t brightness,unsigned action);
  static uint32_t display13PanelBrightness(void *controller,uint32_t brightness);
+#ifdef KERNEL
+ static void display13BLStep(thread_call_param_t,thread_call_param_t);
+#endif
  static void display13PanelPWMEnable(void *access);
  static void display13PanelPWMPeriod(void *access);
  static uint32_t wrapDisplay13PanelPower(void *controller,uint32_t state);

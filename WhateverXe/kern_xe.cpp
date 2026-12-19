@@ -100,6 +100,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_panel_depth.hpp"
 #include "kern_xelp_panel_power.hpp"
 #include "kern_display13_panel.hpp"
+#include "kern_display13_bl_smoother.hpp"
 #include "kern_tgl_pcode_gate.hpp"
 #include "kern_tgl_pcode_edram.hpp"
 #include "kern_tgl_tc_cold.hpp"
@@ -4943,6 +4944,11 @@ struct Display13FBPowerContext {
     bool tcSignalReady[4] {};
     IOLock *panelLock {};
     Display13Panel::State panel;
+#ifdef KERNEL
+    Display13BLSmoother::State blSmooth;
+    thread_call_t blThreadCall {};
+    bool blDisabledChecked {}, blDisabled {};
+#endif
     bool panelFaulted {};
     bool bootPanel {};
     OSObject *firmwareLink {}; // Borrowed from the adopted path. Cleared before port stop.
@@ -15450,6 +15456,39 @@ bool XE::display13PanelAUX(void *controller,uint32_t brightness,unsigned action)
  if(pg)ok=display13PanelPowerReference(false) && ok;
  IOLockUnlock(c.lock);if(bound)port->release();return ok;
 }
+#ifdef KERNEL
+__attribute__((noinline)) void XE::display13BLStep(thread_call_param_t,thread_call_param_t) {
+ auto &c=display13FBPower;if(!c.lock)return;
+ bool rearm=false;thread_call_t call=nullptr;
+ IOLockLock(c.lock);
+ uint32_t outLevel=0;bool keepGoing=false;
+ if(c.blSmooth.tick(outLevel,keepGoing)) {
+  Display13FBPanelIO io{c.map};uint32_t duty=0;
+  bool ok=false;
+  if(!c.panelFaulted && !c.panel.aux && c.panel.pwm.valid() &&
+     display13PanelTarget(c.controller) && c.panel.pwm.duty(outLevel,duty) &&
+     display13PanelPowerReference(true)) {
+   const auto pps=io.read(0xC7200);
+   if(pps!=UINT32_MAX && (pps&0x80000000U)) {
+    io.write(0xC8258,duty);
+    ok=io.read(0xC8258)==duty;
+   }
+   ok=display13PanelPowerReference(false) && ok;
+  }
+  if(!ok) {
+   c.blSmooth.abort();
+   keepGoing=false;
+  }
+ }
+ if(keepGoing && c.blThreadCall) {rearm=true;call=c.blThreadCall;}
+ IOLockUnlock(c.lock);
+ if(rearm && call) {
+  uint64_t dl=0;
+  clock_interval_to_deadline(Display13BLSmoother::TickMs,1000000,&dl);
+  thread_call_enter_delayed(call,dl);
+ }
+}
+#endif
 uint32_t XE::display13PanelBrightness(void *controller,uint32_t brightness) {
  if(!display13PanelCapture(controller))return kIOReturnNotReady;
  auto &c=display13FBPower;
@@ -15458,7 +15497,63 @@ uint32_t XE::display13PanelBrightness(void *controller,uint32_t brightness) {
   if(ok)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
   IOLockUnlock(c.panelLock);return ok?0:kIOReturnNotReady;
  }
+#ifdef KERNEL
+ if(!c.blDisabledChecked) {
+  c.blDisabled=checkKernelArgument("-wex-no-bls");
+  c.blDisabledChecked=true;
+ }
+ if(!c.blDisabled && !c.blThreadCall) {
+  thread_call_t allocated=thread_call_allocate(display13BLStep,nullptr);
+  if(allocated && !__sync_bool_compare_and_swap(&c.blThreadCall,nullptr,allocated))
+   thread_call_free(allocated);
+ }
+#endif
  IOLockLock(c.lock);Display13FBPanelIO io{c.map};bool ok=false;uint32_t duty=0;
+#ifdef KERNEL
+ bool needSchedule=false,needCancel=false;
+ thread_call_t cancelCall=nullptr,schedCall=nullptr;
+ if(display13PanelTarget(controller) && c.panel.pwm.duty(brightness,duty)) {
+  const bool allowSmooth=!c.blDisabled && !c.panelFaulted && c.blThreadCall!=nullptr;
+  if(!c.blSmooth.request(brightness,allowSmooth,needSchedule,needCancel)) {
+   if(display13PanelPowerReference(true)) {
+    const auto pps=io.read(0xC7200);
+    const bool panelOn=pps!=UINT32_MAX && (pps&0x80000000U)!=0;
+    ok=display13PanelPowerReference(false);
+    if(panelOn && ok) {
+     *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
+     if(needSchedule)schedCall=c.blThreadCall;
+     IOLockUnlock(c.lock);
+     if(schedCall) {
+      uint64_t dl=0;
+      clock_interval_to_deadline(Display13BLSmoother::TickMs,1000000,&dl);
+      thread_call_enter_delayed(schedCall,dl);
+     }
+     return 0;
+    }
+    // Panel not lit yet or power ref failed: abort ramp and fall back to snap.
+    c.blSmooth.abort();
+    needCancel=true;
+    ok=false;
+   } else {
+    c.blSmooth.abort();
+    IOLockUnlock(c.lock);
+    return kIOReturnNotReady;
+   }
+  }
+  if(needCancel)cancelCall=c.blThreadCall;
+  if(display13PanelPowerReference(true)) {
+   io.write(0xC8258,duty);ok=io.read(0xC8258)==duty;
+   if(ok) {
+    *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
+    c.blSmooth.from=c.blSmooth.current=c.blSmooth.target=brightness;
+   }
+   ok=display13PanelPowerReference(false) && ok;
+  }
+ }
+ IOLockUnlock(c.lock);
+ if(cancelCall)thread_call_cancel(cancelCall);
+ return ok?0:kIOReturnNotReady;
+#else
  if(display13PanelTarget(controller) && c.panel.pwm.duty(brightness,duty) &&
     display13PanelPowerReference(true)) {
   io.write(0xC8258,duty);ok=io.read(0xC8258)==duty;
@@ -15466,6 +15561,7 @@ uint32_t XE::display13PanelBrightness(void *controller,uint32_t brightness) {
   ok=display13PanelPowerReference(false) && ok;
  }
  IOLockUnlock(c.lock);return ok?0:kIOReturnNotReady;
+#endif
 }
 // Replace the native period write too: an AUX-only panel has no PWM period.
 void XE::display13PanelPWMPeriod(void *access) {
@@ -15509,9 +15605,16 @@ uint32_t XE::wrapDisplay13PanelPower(void *controller,uint32_t state) {
   }
  }
  IOLockLock(c.lock);Display13FBPanelIO io{c.map};Display13Panel::OnGate gate;
+#ifdef KERNEL
+ thread_call_t blCancel=nullptr;
+ if(state!=2 && c.blSmooth.onPanelPower(false))blCancel=c.blThreadCall;
+#endif
  const bool owned=display13PanelTarget(controller) && display13PanelPowerReference(true);
  const bool ready=owned && (state!=2 || gate.begin(io));
  IOLockUnlock(c.lock);
+#ifdef KERNEL
+ if(blCancel)thread_call_cancel(blCancel);
+#endif
  const auto result=ready?FunctionCast(wrapDisplay13PanelPower,s->orgDisplay13PanelPower)(controller,state):uint32_t(kIOReturnNotReady);
  IOLockLock(c.lock);
  // Always restore the workaround before releasing our PG, also after failed on.
@@ -15522,6 +15625,9 @@ uint32_t XE::wrapDisplay13PanelPower(void *controller,uint32_t state) {
   ok=ok && status!=UINT32_MAX && (state==2 ? (status&0x80000000U)!=0 : !(status&0x80000000U));
   ok=display13PanelPowerReference(false) && ok;
  }
+#ifdef KERNEL
+ if(state==2 && ok)c.blSmooth.onPanelPower(true);
+#endif
  if(!ok)c.panelFaulted=true;
  IOLockUnlock(c.lock);IOLockUnlock(c.panelLock);
  return ok?result:uint32_t(kIOReturnNotReady);
