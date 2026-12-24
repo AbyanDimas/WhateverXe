@@ -52,6 +52,7 @@
 #include "kern_display13_sleep_wells.hpp"
 #include "kern_hdmi_edid.hpp"
 #include "kern_tgl_hangfix.hpp"
+#include "kern_display13_dither.hpp"
 
 namespace {
 bool display13HDMIRawEDID = false;
@@ -13875,6 +13876,9 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLHangFixGate", hangFixHostReady && xelpSelectedGPU != nullptr);
 			if (hangFixHostReady && xelpSelectedGPU) {
 				TGLHangFix::initWatchdogs(xelpSelectedGPU, disableIecp, disableSemKick);
+				if (adlnDetected || display13FramebufferRequested) {
+					Display13Dither::init(xelpSelectedGPU, checkKernelArgument("-wex-d13-dither"));
+				}
 			}
 			if (hangFixHostReady && !disableScanlineKick) {
 				const bool kickReady = TGLHangFix::installScanlineKick(patcher, index, address, size);

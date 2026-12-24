@@ -135,25 +135,29 @@ thread_call_t sIecpCall = nullptr;
 uint32_t sIecpStat[8] {}; // checks, writes, rewrites, no_bar, no_ack, d3, last_before, current
 
 __attribute__((noinline)) void iecpTimerCallback(thread_call_param_t, thread_call_param_t) {
-    ++sIecpStat[0];
+    __atomic_fetch_add(&sIecpStat[0], 1U, __ATOMIC_RELAXED);
     volatile uint8_t *bar = mapBar();
     if (!bar) {
-        ++sIecpStat[3];
+        __atomic_fetch_add(&sIecpStat[3], 1U, __ATOMIC_RELAXED);
     } else if (mmioRead(bar, 0xD50U) == ~0U) {
-        ++sIecpStat[5];
+        __atomic_fetch_add(&sIecpStat[5], 1U, __ATOMIC_RELAXED);
     } else {
-        if (!acquireForceWakeBit7(bar, 0xA540U, 0xD50U, 20)) {
-            ++sIecpStat[4];
+        const bool fwOk = acquireForceWakeBit7(bar, 0xA540U, 0xD50U, 20);
+        if (!fwOk) {
+            __atomic_fetch_add(&sIecpStat[4], 1U, __ATOMIC_RELAXED);
         } else {
             const uint32_t v = mmioRead(bar, TGLHangFixPolicy::kVdboxCgctl3F10);
             if (TGLHangFixPolicy::needsIecpWorkaround(v)) {
                 mmioWrite(bar, TGLHangFixPolicy::kVdboxCgctl3F10, v | TGLHangFixPolicy::kIecpUnitClkGateDisBit);
-                ++sIecpStat[sIecpStat[1] ? 2 : 1];
-                sIecpStat[6] = v;
+                const uint32_t prevWrites = __atomic_load_n(&sIecpStat[1], __ATOMIC_RELAXED);
+                __atomic_fetch_add(&sIecpStat[prevWrites ? 2 : 1], 1U, __ATOMIC_RELAXED);
+                __atomic_store_n(&sIecpStat[6], v, __ATOMIC_RELAXED);
             }
-            sIecpStat[7] = mmioRead(bar, TGLHangFixPolicy::kVdboxCgctl3F10);
+            __atomic_store_n(&sIecpStat[7], mmioRead(bar, TGLHangFixPolicy::kVdboxCgctl3F10), __ATOMIC_RELAXED);
         }
-        releaseForceWakeBit7(bar, 0xA540U);
+        if (fwOk || mmioRead(bar, 0xD50U) != ~0U) {
+            releaseForceWakeBit7(bar, 0xA540U);
+        }
     }
     uint64_t dl = 0;
     clock_interval_to_deadline(60000, 1000000, &dl);
@@ -161,7 +165,11 @@ __attribute__((noinline)) void iecpTimerCallback(thread_call_param_t, thread_cal
 }
 
 bool serializeIecpLive(void *, void *, OSSerialize *serializer) {
-    OSData *data = OSData::withBytes(sIecpStat, sizeof(sIecpStat));
+    uint32_t snap[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        snap[i] = __atomic_load_n(&sIecpStat[i], __ATOMIC_RELAXED);
+    }
+    OSData *data = OSData::withBytes(snap, sizeof(snap));
     if (!data) return false;
     const bool ok = data->serialize(serializer);
     data->release();
@@ -179,10 +187,10 @@ TGLHangFixPolicy::SemEngineState sSemEngines[2] {
 uint32_t sSemStats[3] {}; // ticks, d3_or_nobar, fw_ack_fail
 
 __attribute__((noinline)) void semKickTimerCallback(thread_call_param_t, thread_call_param_t) {
-    ++sSemStats[0];
+    __atomic_fetch_add(&sSemStats[0], 1U, __ATOMIC_RELAXED);
     volatile uint8_t *bar = mapBar();
     if (!bar || mmioRead(bar, TGLHangFixPolicy::kRcsBase + TGLHangFixPolicy::kRingCtlOffset) == ~0U) {
-        ++sSemStats[1];
+        __atomic_fetch_add(&sSemStats[1], 1U, __ATOMIC_RELAXED);
     } else {
         for (auto &eng : sSemEngines) {
             const uint32_t ctl = mmioRead(bar, eng.base + TGLHangFixPolicy::kRingCtlOffset);
@@ -193,20 +201,20 @@ __attribute__((noinline)) void semKickTimerCallback(thread_call_param_t, thread_
             const bool gtOk = acquireForceWakeBit7(bar, 0xA188U, 0x130044U, 100);
             const bool rnOk = gtOk && acquireForceWakeBit7(bar, 0xA278U, 0xD84U, 100);
             if (!gtOk || !rnOk) {
-                ++sSemStats[2];
-                releaseForceWakeBit7(bar, 0xA278U);
-                releaseForceWakeBit7(bar, 0xA188U);
+                __atomic_fetch_add(&sSemStats[2], 1U, __ATOMIC_RELAXED);
+                if (rnOk) releaseForceWakeBit7(bar, 0xA278U);
+                if (gtOk) releaseForceWakeBit7(bar, 0xA188U);
                 continue;
             }
             const uint32_t curCtl = mmioRead(bar, eng.base + TGLHangFixPolicy::kRingCtlOffset);
             if (curCtl != ~0U && (curCtl & TGLHangFixPolicy::kRingWaitSemaphoreBit)) {
                 mmioWrite(bar, eng.base + TGLHangFixPolicy::kRingCtlOffset,
                           TGLHangFixPolicy::clearSemaphoreCtlValue(curCtl));
-                ++eng.kicks;
+                __atomic_fetch_add(&eng.kicks, 1U, __ATOMIC_RELAXED);
                 IODelay(50);
                 if ((mmioRead(bar, eng.base + TGLHangFixPolicy::kRingCtlOffset) &
                      TGLHangFixPolicy::kRingWaitSemaphoreBit) == 0) {
-                    ++eng.cleared;
+                    __atomic_fetch_add(&eng.cleared, 1U, __ATOMIC_RELAXED);
                 }
             }
             releaseForceWakeBit7(bar, 0xA278U);
@@ -220,9 +228,15 @@ __attribute__((noinline)) void semKickTimerCallback(thread_call_param_t, thread_
 
 bool serializeSemLive(void *, void *, OSSerialize *serializer) {
     const uint32_t out[9] {
-        sSemStats[0], sSemStats[1], sSemStats[2],
-        sSemEngines[0].detected, sSemEngines[0].kicks, sSemEngines[0].cleared,
-        sSemEngines[1].detected, sSemEngines[1].kicks, sSemEngines[1].cleared
+        __atomic_load_n(&sSemStats[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&sSemStats[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&sSemStats[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&sSemEngines[0].detected, __ATOMIC_RELAXED),
+        __atomic_load_n(&sSemEngines[0].kicks, __ATOMIC_RELAXED),
+        __atomic_load_n(&sSemEngines[0].cleared, __ATOMIC_RELAXED),
+        __atomic_load_n(&sSemEngines[1].detected, __ATOMIC_RELAXED),
+        __atomic_load_n(&sSemEngines[1].kicks, __ATOMIC_RELAXED),
+        __atomic_load_n(&sSemEngines[1].cleared, __ATOMIC_RELAXED)
     };
     OSData *data = OSData::withBytes(out, sizeof(out));
     if (!data) return false;
@@ -278,6 +292,9 @@ bool wrapCheckForProgress(void *scheduler, uint32_t type) {
     auto progress = reinterpret_cast<volatile uint64_t *>(streamer + 0x1C40);
     const uint64_t base = *progress;
     for (uint32_t i = 0; i < kKickTries; ++i) {
+        if ((owner[0x1190] & 0x20U) || streamer[0x1C00]) {
+            break;
+        }
         sSwCsHandler(streamer, source, 1);
         __atomic_fetch_add(&sKickStats[6], 1ULL, __ATOMIC_RELAXED);
         if (static_cast<int32_t>(static_cast<uint32_t>(*progress - base)) > 0) {
